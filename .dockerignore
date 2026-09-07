@@ -6,7 +6,13 @@
 .dockerignore
 .DS_Store
 __pycache__
+**/__pycache__
 *.pyc
+*.pyo
+*.pyd
+.venv
+venv
+temp
 README.md
 docker-compose.yml
 data

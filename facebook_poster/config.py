@@ -19,6 +19,7 @@ class Settings:
     b2_application_key: str
     quotes_json_path: str
     presign_expiration_seconds: int
+    quotes_low_watermark: int
     telegram_bot_token: Optional[str]
     telegram_chat_id: Optional[str]
 
@@ -37,6 +38,8 @@ def load_settings() -> Settings:
     presign_expiration_seconds = int(
         os.environ.get("FACEBOOK_PRESIGN_EXPIRATION_SECONDS", "900")
     )
+    # This store is consume-once, so it needs topping up. Warn before it runs dry.
+    quotes_low_watermark = int(os.environ.get("QUOTES_LOW_WATERMARK", "50"))
 
     return Settings(
         facebook_page_access_token=_get_env("FACEBOOK_PAGE_ACCESS_TOKEN"),
@@ -48,6 +51,7 @@ def load_settings() -> Settings:
         b2_application_key=_get_env("B2_APPLICATION_KEY"),
         quotes_json_path=_get_env("QUOTES_JSON_PATH"),
         presign_expiration_seconds=presign_expiration_seconds,
+        quotes_low_watermark=quotes_low_watermark,
         telegram_bot_token=os.environ.get("TELEGRAM_BOT_TOKEN") or None,
         telegram_chat_id=os.environ.get("TELEGRAM_CHAT_ID") or None,
     )

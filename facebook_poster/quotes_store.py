@@ -61,7 +61,19 @@ class QuotesStore:
         chosen = random.choice(valid)
         return QuoteEntry(image=chosen["image"], caption=chosen["caption"])
 
+    def count(self) -> int:
+        """Number of usable entries left.
+
+        This store is consume-once — every published entry is deleted from the
+        file and its image is hard-purged from B2 — so the remaining count is
+        the posting runway and is worth surfacing.
+        """
+        return sum(1 for e in self._load() if _is_valid_entry(e))
+
     def remove(self, entry: QuoteEntry) -> None:
+        # Matching on `image` alone is deliberate: publishing purges every
+        # version of that object from B2, so any other entry pointing at the
+        # same filename is already unusable and should go with it.
         entries = self._load()
         remaining = [
             e for e in entries

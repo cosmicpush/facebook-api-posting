@@ -4,7 +4,7 @@ import os
 import sys
 import tempfile
 from contextlib import contextmanager
-from typing import Iterator, Optional
+from typing import Iterator, Optional, Tuple
 
 import requests
 
@@ -12,6 +12,7 @@ from .b2_storage import B2StorageClient, B2StorageError, ObjectRef
 from .config import load_settings
 from .facebook_api import (
     FacebookApiError,
+    FacebookApiUncertain,
     PublishedPhoto,
     get_page_details,
     publish_photo,
@@ -21,6 +22,11 @@ from .quotes_store import QuoteEntry, QuotesStore, QuotesStoreError
 logger = logging.getLogger("facebook_poster")
 
 DEFAULT_LOCKFILE_PATH = os.path.join(tempfile.gettempdir(), "facebook_poster.lock")
+
+# How many stale entries to skip past before giving up on a run. Entries whose
+# image has vanished from B2 are pruned and another is drawn, so a single bad
+# entry no longer costs a whole posting slot.
+MAX_ENTRY_ATTEMPTS = 5
 
 
 class _StepFailed(Exception):
@@ -100,6 +106,41 @@ def _exclusive_lock(path: str) -> Iterator[bool]:
         os.close(fd)
 
 
+def _select_available_entry(
+    quotes: QuotesStore,
+    storage: B2StorageClient,
+    bucket: str,
+    prefix: Optional[str],
+) -> Tuple[QuoteEntry, ObjectRef]:
+    """Draw a quote entry whose image actually exists in B2.
+
+    A stale entry — one whose image was purged but whose line survived in the
+    quotes file — used to abort the whole run. Prune it and draw again instead,
+    so one bad entry does not cost a posting slot.
+    """
+    for attempt in range(1, MAX_ENTRY_ATTEMPTS + 1):
+        entry = quotes.pick_random()
+        obj = ObjectRef(bucket=bucket, key=_build_object_key(prefix, entry.image))
+
+        if storage.object_exists(obj):
+            return entry, obj
+
+        logger.warning(
+            "Image %s referenced in quotes.json is missing from B2; "
+            "pruning stale entry (attempt %d/%d)",
+            obj.uri,
+            attempt,
+            MAX_ENTRY_ATTEMPTS,
+        )
+        # If the prune fails the same entry would be drawn forever, so let the
+        # error out rather than spinning.
+        quotes.remove(entry)
+
+    raise QuotesStoreError(
+        f"Gave up after {MAX_ENTRY_ATTEMPTS} entries whose images were missing from B2"
+    )
+
+
 def main() -> int:
     logging.basicConfig(
         level=logging.INFO,
@@ -154,16 +195,24 @@ def _run(
     selected_entry: Optional[QuoteEntry] = None
     selected_object: Optional[ObjectRef] = None
     published: Optional[PublishedPhoto] = None
+    storage: Optional[B2StorageClient] = None
     last_error: Optional[str] = None
+    remaining: Optional[int] = None
 
-    def finish(result_code: int, *, error: Optional[str] = None) -> int:
+    def finish(
+        result_code: int,
+        *,
+        error: Optional[str] = None,
+        heading: Optional[str] = None,
+    ) -> int:
         final_error = error or last_error
         if telegram_bot_token and telegram_chat_id:
-            heading = (
-                "✅ Facebook photo published"
-                if result_code == 0
-                else "❌ Facebook poster failed"
-            )
+            if heading is None:
+                heading = (
+                    "✅ Facebook photo published"
+                    if result_code == 0
+                    else "❌ Facebook poster failed"
+                )
             lines = [heading, f"Facebook Page: {account_label}"]
             if selected_object:
                 lines.append(f"Object Key: {selected_object.key}")
@@ -171,37 +220,34 @@ def _run(
                 lines.append(f"Photo ID: {published.photo_id}")
                 if published.post_id:
                     lines.append(f"Post ID: {published.post_id}")
+            if remaining is not None:
+                lines.append(f"Quotes remaining: {remaining}")
             if final_error:
                 lines.append(f"Error: {final_error}")
             _send_telegram_message(telegram_bot_token, telegram_chat_id, "\n".join(lines))
         return result_code
 
+    def consume_entry() -> None:
+        """Delete the published entry. Failures are warnings only."""
+        if selected_entry is None:
+            return
+        try:
+            quotes.remove(selected_entry)
+            logger.info("Removed entry for %s from quotes file", selected_entry.image)
+        except QuotesStoreError as exc:
+            logger.warning("Failed to update quotes file: %s", exc)
+
     quotes = QuotesStore(settings.quotes_json_path)
 
     try:
-        with _step("Pick quote entry"):
-            selected_entry = quotes.pick_random()
-        logger.info("Selected quote entry for image %s", selected_entry.image)
-
         with _step("Initialize B2 storage client"):
             storage = B2StorageClient(settings.b2_key_id, settings.b2_application_key)
 
-        key = _build_object_key(settings.object_prefix, selected_entry.image)
-        selected_object = ObjectRef(bucket=settings.bucket, key=key)
-
-        with _step("Check image in B2"):
-            exists = storage.object_exists(selected_object)
-
-        if not exists:
-            logger.warning(
-                "Image %s referenced in quotes.json is missing from B2; pruning stale entry",
-                selected_object.uri,
+        with _step("Pick quote entry"):
+            selected_entry, selected_object = _select_available_entry(
+                quotes, storage, settings.bucket, settings.object_prefix
             )
-            try:
-                quotes.remove(selected_entry)
-            except QuotesStoreError as exc:
-                logger.warning("Failed to prune stale quotes entry: %s", exc)
-            return finish(1, error=f"Image missing in B2: {selected_object.key}")
+        logger.info("Selected quote entry for image %s", selected_entry.image)
 
         with _step("Generate presigned URL"):
             presigned_url = storage.generate_presigned_url(
@@ -212,14 +258,30 @@ def _run(
             settings.presign_expiration_seconds,
         )
 
-        with _step("Publish photo to Facebook"):
-            published = publish_photo(
-                settings.facebook_page_access_token,
-                settings.facebook_page_id,
-                presigned_url,
-                selected_entry.caption,
-                settings.graph_api_version,
-            )
+        try:
+            with _step("Publish photo to Facebook"):
+                published = publish_photo(
+                    settings.facebook_page_access_token,
+                    settings.facebook_page_id,
+                    presigned_url,
+                    selected_entry.caption,
+                    settings.graph_api_version,
+                )
+        except _StepFailed as exc:
+            # An uncertain publish may already be live. Consuming the entry
+            # trades a possible lost quote — one of thousands — for the
+            # certainty of never posting the same image twice.
+            if isinstance(exc.__cause__, FacebookApiUncertain):
+                logger.error("Publish outcome unknown: %s", exc)
+                consume_entry()
+                _purge_object(storage, selected_object, settings.bucket)
+                return finish(
+                    1,
+                    error=str(exc),
+                    heading="⚠️ Facebook publish outcome UNKNOWN — verify the Page",
+                )
+            raise
+
         logger.info(
             "Published Facebook photo %s (post %s)",
             published.photo_id,
@@ -229,31 +291,47 @@ def _run(
     except _StepFailed as exc:
         last_error = str(exc)
         return finish(1, error=last_error)
+    except Exception as exc:  # noqa: BLE001 - last-resort notifier
+        # Without this the run would die with a bare traceback and no alert,
+        # which is the failure mode least likely to be noticed.
+        logger.exception("Unexpected error")
+        last_error = f"{type(exc).__name__}: {exc}"
+        return finish(1, error=last_error)
 
     # Post is live. From here on, failures only produce warnings — the
     # entry has effectively been consumed.
-    try:
-        quotes.remove(selected_entry)
-        logger.info("Removed entry for %s from quotes file", selected_entry.image)
-    except QuotesStoreError as exc:
-        logger.warning("Photo posted but failed to update quotes file: %s", exc)
+    consume_entry()
+    _purge_object(storage, selected_object, settings.bucket)
 
     try:
-        removed = storage.purge_object_versions(selected_object)
-        logger.info(
-            "Purged %s version(s) of %s from bucket %s",
-            removed,
-            selected_object.key,
-            settings.bucket,
-        )
-    except B2StorageError as exc:
-        logger.warning(
-            "Photo posted but failed to purge %s: %s",
-            selected_object.uri,
-            exc,
-        )
+        remaining = quotes.count()
+        logger.info("%d quote entries remaining", remaining)
+        if remaining <= settings.quotes_low_watermark:
+            logger.warning(
+                "Only %d quote entries remain (warning threshold %d) — top up quotes.json",
+                remaining,
+                settings.quotes_low_watermark,
+            )
+    except QuotesStoreError as exc:
+        logger.warning("Could not count remaining quotes: %s", exc)
 
     return finish(0)
+
+
+def _purge_object(
+    storage: Optional[B2StorageClient],
+    obj: Optional[ObjectRef],
+    bucket: str,
+) -> None:
+    if storage is None or obj is None:
+        return
+    try:
+        removed = storage.purge_object_versions(obj)
+        logger.info(
+            "Purged %s version(s) of %s from bucket %s", removed, obj.key, bucket
+        )
+    except B2StorageError as exc:
+        logger.warning("Photo posted but failed to purge %s: %s", obj.uri, exc)
 
 
 if __name__ == "__main__":
